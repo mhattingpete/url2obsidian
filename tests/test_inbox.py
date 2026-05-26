@@ -112,16 +112,16 @@ def test_list_pending_retries_on_edeadlk(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(inbox_mod, "_READ_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     (tmp_path / "inbox.processing").write_text("https://example.com/a\n")
 
-    real_read_text = Path.read_text
+    real_copy = inbox_mod._copy_via_cp
     calls = {"n": 0}
 
-    def flaky_read_text(self: Path, *args, **kwargs) -> str:
-        if self.name == "inbox.processing" and calls["n"] < 2:
+    def flaky_copy(src: Path, dst: Path) -> None:
+        if calls["n"] < 2:
             calls["n"] += 1
             raise OSError(errno.EDEADLK, "simulated bird lock")
-        return real_read_text(self, *args, **kwargs)
+        real_copy(src, dst)
 
-    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(inbox_mod, "_copy_via_cp", flaky_copy)
     items = FileInbox(tmp_path).list_pending()
     assert [i.url for i in items] == ["https://example.com/a"]
     assert calls["n"] == 2
@@ -135,10 +135,10 @@ def test_list_pending_reraises_after_exhausted_retries(
     monkeypatch.setattr(inbox_mod, "_READ_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     (tmp_path / "inbox.processing").write_text("https://example.com/a\n")
 
-    def always_deadlock(self: Path, *args, **kwargs) -> str:
+    def always_deadlock(src: Path, dst: Path) -> None:
         raise OSError(errno.EDEADLK, "always locked")
 
-    monkeypatch.setattr(Path, "read_text", always_deadlock)
+    monkeypatch.setattr(inbox_mod, "_copy_via_cp", always_deadlock)
     with pytest.raises(OSError) as exc_info:
         FileInbox(tmp_path).list_pending()
     assert exc_info.value.errno == errno.EDEADLK
@@ -154,15 +154,90 @@ def test_list_pending_does_not_retry_non_edeadlk_errors(
     (tmp_path / "inbox.processing").write_text("https://example.com/a\n")
     calls = {"n": 0}
 
-    def always_eacces(self: Path, *args, **kwargs) -> str:
+    def always_eacces(src: Path, dst: Path) -> None:
         calls["n"] += 1
         raise OSError(errno.EACCES, "denied")
 
-    monkeypatch.setattr(Path, "read_text", always_eacces)
+    monkeypatch.setattr(inbox_mod, "_copy_via_cp", always_eacces)
     with pytest.raises(OSError) as exc_info:
         FileInbox(tmp_path).list_pending()
     assert exc_info.value.errno == errno.EACCES
     assert calls["n"] == 1
+
+
+def test_failure_count_increments_on_edeadlk_and_resets_on_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from url2obsidian import inbox as inbox_mod
+
+    monkeypatch.setattr(inbox_mod, "_READ_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    (tmp_path / "inbox.processing").write_text("https://example.com/a\n")
+    inbox = FileInbox(tmp_path)
+    assert inbox.consecutive_read_failures == 0
+
+    monkeypatch.setattr(
+        inbox_mod,
+        "_copy_via_cp",
+        lambda src, dst: (_ for _ in ()).throw(OSError(errno.EDEADLK, "locked")),
+    )
+    for expected in (1, 2, 3):
+        with pytest.raises(OSError):
+            inbox.list_pending()
+        assert inbox.consecutive_read_failures == expected
+
+    # Real cp restored; next read succeeds and clears the counter.
+    monkeypatch.undo()
+    items = inbox.list_pending()
+    assert [i.url for i in items] == ["https://example.com/a"]
+    assert inbox.consecutive_read_failures == 0
+
+
+def test_notify_fires_when_threshold_crossed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from url2obsidian import inbox as inbox_mod
+
+    monkeypatch.setattr(inbox_mod, "_READ_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(inbox_mod, "_PERSISTENT_FAILURE_THRESHOLD", 3)
+    monkeypatch.setattr(
+        inbox_mod,
+        "_copy_via_cp",
+        lambda src, dst: (_ for _ in ()).throw(OSError(errno.EDEADLK, "locked")),
+    )
+    (tmp_path / "inbox.processing").write_text("https://example.com/a\n")
+
+    notifications: list[tuple[Path, int]] = []
+    monkeypatch.setattr(
+        inbox_mod,
+        "_notify_persistent_failure",
+        lambda path, count: notifications.append((path, count)),
+    )
+
+    inbox = FileInbox(tmp_path)
+    for _ in range(5):
+        with pytest.raises(OSError):
+            inbox.list_pending()
+
+    # Exactly one notification, fired when count hit the threshold.
+    assert len(notifications) == 1
+    assert notifications[0][1] == 3
+
+
+def test_copy_via_cp_actually_copies(tmp_path: Path):
+    from url2obsidian.inbox import _copy_via_cp
+
+    src = tmp_path / "src.txt"
+    src.write_text("hello world\n")
+    dst = tmp_path / "dst.txt"
+    _copy_via_cp(src, dst)
+    assert dst.read_text() == "hello world\n"
+
+
+def test_copy_via_cp_raises_oserror_on_missing_source(tmp_path: Path):
+    from url2obsidian.inbox import _copy_via_cp
+
+    with pytest.raises(OSError):
+        _copy_via_cp(tmp_path / "does-not-exist", tmp_path / "dst")
 
 
 def test_enqueue_appends_to_inbox(tmp_path: Path):
