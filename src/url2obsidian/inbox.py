@@ -1,4 +1,6 @@
 import errno
+import subprocess
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,10 +13,54 @@ log = structlog.get_logger("url2obsidian")
 
 # iCloud Drive's `bird` daemon holds NSFileCoordinator locks on synced files.
 # Plain Path.read_text()/stat() don't participate in coordination, so they
-# surface those locks as OSError(EDEADLK). The contention windows are
-# typically sub-second; a small bounded retry covers them. On exhaustion,
-# the exception re-raises and the next launchd tick is the outer retry.
-_READ_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0)
+# surface those locks as OSError(EDEADLK). The contention windows are usually
+# sub-second, but bird occasionally holds a file for tens of seconds during
+# uploads/downloads. The backoff sums to ~18.5s so a single launchd tick has
+# a fighting chance; on exhaustion the exception re-raises and the next
+# launchd tick is the outer retry.
+_READ_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0, 5.0, 10.0)
+
+# Persistent-failure threshold: notify after this many consecutive read
+# failures across launchd ticks (5 ticks × 5min ≈ 25min stuck).
+_PERSISTENT_FAILURE_THRESHOLD = 5
+
+
+def _copy_via_cp(src: Path, dst: Path) -> None:
+    """Copy via /bin/cp, which uses copyfile() and participates in iCloud
+    NSFileCoordinator. Raises OSError(EDEADLK) if cp itself hits a lock so
+    the caller's retry loop can handle it uniformly with direct-read errors.
+    """
+    result = subprocess.run(  # noqa: S603
+        ["/bin/cp", "-p", str(src), str(dst)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode == 0:
+        return
+    stderr = result.stderr.strip() or "cp failed"
+    lowered = stderr.lower()
+    if "deadlock" in lowered or "resource busy" in lowered:
+        raise OSError(errno.EDEADLK, stderr)
+    raise OSError(errno.EIO, stderr)
+
+
+def _notify_persistent_failure(path: Path, count: int) -> None:
+    """Fire a macOS Notification Center toast. Best-effort; failures swallowed."""
+    title = "url2obsidian: inbox stuck"
+    msg = f"{count} consecutive read failures on {path.name}"
+    script = (
+        f'display notification "{msg}" with title "{title}"'
+    )
+    try:
+        subprocess.run(  # noqa: S603
+            ["/usr/bin/osascript", "-e", script],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("notify_failed", error=str(e))
 
 
 class FileInbox:
@@ -34,16 +80,24 @@ class FileInbox:
         self._processing = inbox_dir / "inbox.processing"
         self._processed = inbox_dir / "processed.log"
         self._failed = inbox_dir / "failed.log"
+        self._failure_count = inbox_dir / ".read_failure_count"
         self._pending: set[str] = set()
 
     def list_pending(self) -> list[Item]:
         if not self._processing.exists():
             if not self._inbox.exists():
+                self._reset_failure_count()
                 return []
             self._dir.mkdir(parents=True, exist_ok=True)
             self._inbox.rename(self._processing)
 
-        mtime, text = self._read_processing_with_retry()
+        try:
+            mtime, text = self._read_processing_with_retry()
+        except OSError:
+            self._bump_failure_count()
+            raise
+        self._reset_failure_count()
+
         received_at = datetime.fromtimestamp(mtime, tz=UTC)
         items: list[Item] = []
         seen: set[str] = set()
@@ -72,6 +126,13 @@ class FileInbox:
         with self._inbox.open("a") as f:
             f.write(url.strip() + "\n")
 
+    @property
+    def consecutive_read_failures(self) -> int:
+        try:
+            return int(self._failure_count.read_text().strip())
+        except (FileNotFoundError, ValueError):
+            return 0
+
     def _append_log(self, path: Path, url: str, extra: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(UTC).isoformat()
@@ -88,8 +149,7 @@ class FileInbox:
             if backoff:
                 time.sleep(backoff)
             try:
-                mtime = self._processing.stat().st_mtime
-                return mtime, self._processing.read_text()
+                return self._read_processing_once()
             except OSError as e:
                 if e.errno != errno.EDEADLK:
                     raise
@@ -102,3 +162,42 @@ class FileInbox:
                 )
         assert last_err is not None
         raise last_err
+
+    def _read_processing_once(self) -> tuple[float, str]:
+        """One read attempt via /bin/cp (iCloud-coordinated), then read the copy.
+
+        Falls back to a direct read if cp itself isn't usable (e.g. binary
+        missing in a stripped container). EDEADLK from cp is preserved so
+        the retry loop can react.
+        """
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".inbox.read.", dir=str(self._dir)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            import os
+
+            os.close(fd)
+            try:
+                _copy_via_cp(self._processing, tmp_path)
+            except FileNotFoundError:
+                # /bin/cp missing — fall back to direct read.
+                return self._processing.stat().st_mtime, self._processing.read_text()
+            return tmp_path.stat().st_mtime, tmp_path.read_text()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _bump_failure_count(self) -> None:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        n = self.consecutive_read_failures + 1
+        self._failure_count.write_text(str(n))
+        if n == _PERSISTENT_FAILURE_THRESHOLD:
+            log.error(
+                "inbox_read_persistent_failure",
+                count=n,
+                path=str(self._processing),
+            )
+            _notify_persistent_failure(self._processing, n)
+
+    def _reset_failure_count(self) -> None:
+        self._failure_count.unlink(missing_ok=True)
