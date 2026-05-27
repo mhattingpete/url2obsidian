@@ -110,6 +110,21 @@ def test_run_once_swallows_oserror_from_list_pending(tmp_path: Path):
     assert vault.written == []
 
 
+def test_unexpected_fetch_exception_marks_failed(tmp_path: Path):
+    """Non-httpx fetch errors (e.g. Playwright Error on PDF URLs) must not
+    crash the worker — they should mark the item failed so the inbox drains."""
+    item = make_item("https://arxiv.org/pdf/2605.14323")
+    inbox = FakeInbox([item])
+    fetcher = FakeFetcher({item.url: RuntimeError("Page.goto: Download is starting")})
+    extractor = FakeExtractor({})
+    vault = FakeVault(tmp_path)
+
+    run_once(inbox, fetcher, extractor, vault)
+
+    assert inbox.clipped == []
+    assert [(i.url, r) for i, r in inbox.failed] == [(item.url, "fetch-unexpected")]
+
+
 def test_one_item_failing_does_not_block_next(tmp_path: Path):
     item_a = make_item("https://example.com/fail")
     item_b = make_item("https://example.com/ok")
