@@ -47,6 +47,14 @@ def _process_one(
         log.warning("fetch_error", url=item.url)
         inbox.mark_failed(item, "fetch")
         return
+    except Exception as e:
+        # Playwright raises its own Error type on e.g. PDF URLs ("Page.goto:
+        # Download is starting"). Without this catch, the exception bubbles
+        # through run_once, kills the launchd tick, and the same URL re-crashes
+        # every interval — stranding the whole inbox.
+        log.warning("fetch_unexpected_error", url=item.url, error=str(e))
+        inbox.mark_failed(item, "fetch-unexpected")
+        return
 
     try:
         article = extractor.extract(fetched.html, item.url)
