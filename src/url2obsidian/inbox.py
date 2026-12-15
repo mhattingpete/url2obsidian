@@ -20,17 +20,19 @@ log = structlog.get_logger("url2obsidian")
 # launchd tick is the outer retry.
 _READ_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0, 5.0, 10.0)
 
-# Persistent-failure threshold: notify after this many consecutive read
-# failures across launchd ticks (5 ticks × 5min ≈ 25min stuck).
+# Persistent-failure threshold: first notify after this many consecutive read
+# failures across launchd ticks (5 ticks x 5min ~= 25min stuck), then re-notify
+# every threshold failures so a long stall keeps reminding instead of going
+# silent after the first toast.
 _PERSISTENT_FAILURE_THRESHOLD = 5
 
 
 def _copy_via_cp(src: Path, dst: Path) -> None:
-    """Copy via /bin/cp, which uses copyfile() and participates in iCloud
-    NSFileCoordinator. Raises OSError(EDEADLK) if cp itself hits a lock so
-    the caller's retry loop can handle it uniformly with direct-read errors.
+    """Copy via /bin/cp, then read the copy (the iCloud read strategy carried
+    over from the prior fix). Raises OSError(EDEADLK) if cp itself hits a lock
+    so the caller's retry loop can handle it uniformly with direct-read errors.
     """
-    result = subprocess.run(  # noqa: S603
+    result = subprocess.run(
         ["/bin/cp", "-p", str(src), str(dst)],
         capture_output=True,
         text=True,
@@ -49,11 +51,9 @@ def _notify_persistent_failure(path: Path, count: int) -> None:
     """Fire a macOS Notification Center toast. Best-effort; failures swallowed."""
     title = "url2obsidian: inbox stuck"
     msg = f"{count} consecutive read failures on {path.name}"
-    script = (
-        f'display notification "{msg}" with title "{title}"'
-    )
+    script = f'display notification "{msg}" with title "{title}"'
     try:
-        subprocess.run(  # noqa: S603
+        subprocess.run(
             ["/usr/bin/osascript", "-e", script],
             capture_output=True,
             timeout=5,
@@ -164,15 +164,16 @@ class FileInbox:
         raise last_err
 
     def _read_processing_once(self) -> tuple[float, str]:
-        """One read attempt via /bin/cp (iCloud-coordinated), then read the copy.
+        """One read attempt: copy out of iCloud via /bin/cp, then read the copy.
 
-        Falls back to a direct read if cp itself isn't usable (e.g. binary
-        missing in a stripped container). EDEADLK from cp is preserved so
+        The copy lands in the system temp dir, NOT inside ``self._dir``. Writing
+        the probe into the synced folder made iCloud's `bird` daemon upload each
+        probe, and that coordination churn is what surfaced as EDEADLK on nearly
+        every cp. Falls back to a direct read if cp itself isn't usable (e.g.
+        binary missing in a stripped container). EDEADLK from cp is preserved so
         the retry loop can react.
         """
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".inbox.read.", dir=str(self._dir)
-        )
+        fd, tmp_name = tempfile.mkstemp(prefix="url2obsidian.read.")
         tmp_path = Path(tmp_name)
         try:
             import os
@@ -191,7 +192,7 @@ class FileInbox:
         self._dir.mkdir(parents=True, exist_ok=True)
         n = self.consecutive_read_failures + 1
         self._failure_count.write_text(str(n))
-        if n == _PERSISTENT_FAILURE_THRESHOLD:
+        if n >= _PERSISTENT_FAILURE_THRESHOLD and n % _PERSISTENT_FAILURE_THRESHOLD == 0:
             log.error(
                 "inbox_read_persistent_failure",
                 count=n,

@@ -192,9 +192,7 @@ def test_failure_count_increments_on_edeadlk_and_resets_on_success(
     assert inbox.consecutive_read_failures == 0
 
 
-def test_notify_fires_when_threshold_crossed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_notify_fires_when_threshold_crossed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from url2obsidian import inbox as inbox_mod
 
     monkeypatch.setattr(inbox_mod, "_READ_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
@@ -238,6 +236,84 @@ def test_copy_via_cp_raises_oserror_on_missing_source(tmp_path: Path):
 
     with pytest.raises(OSError):
         _copy_via_cp(tmp_path / "does-not-exist", tmp_path / "dst")
+
+
+def test_read_probe_is_not_written_inside_inbox_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression: the read probe must be copied to a temp dir OUTSIDE the
+    iCloud-synced folder. Writing it inside the synced dir made `bird` upload
+    each probe, and that coordination churn surfaced as EDEADLK on nearly every
+    cp — stranding the inbox indefinitely.
+    """
+    from url2obsidian import inbox as inbox_mod
+
+    (tmp_path / "inbox.processing").write_text("https://example.com/a\n")
+
+    seen_dst: list[Path] = []
+    real_copy = inbox_mod._copy_via_cp
+
+    def spy_copy(src: Path, dst: Path) -> None:
+        seen_dst.append(Path(dst))
+        real_copy(src, dst)
+
+    monkeypatch.setattr(inbox_mod, "_copy_via_cp", spy_copy)
+
+    items = FileInbox(tmp_path).list_pending()
+    assert [i.url for i in items] == ["https://example.com/a"]
+    assert seen_dst, "cp was never invoked"
+    for dst in seen_dst:
+        assert tmp_path not in dst.parents, f"read probe written inside the synced inbox dir: {dst}"
+
+
+def test_read_preserves_source_mtime_for_received_at(tmp_path: Path):
+    """received_at is derived from the mtime the read returns. Now that the cp
+    probe lives in a different dir, `cp -p` must still carry the source mtime
+    across; if the -p flag were ever dropped the copy would stamp 'now' and
+    received_at would silently drift.
+    """
+    import os
+
+    processing = tmp_path / "inbox.processing"
+    processing.write_text("https://example.com/a\n")
+    known = datetime(2026, 5, 1, 12, 0, tzinfo=UTC).timestamp()
+    os.utime(processing, (known, known))
+
+    items = FileInbox(tmp_path).list_pending()
+    assert [i.url for i in items] == ["https://example.com/a"]
+    assert items[0].received_at == datetime.fromtimestamp(known, tz=UTC)
+
+
+def test_notify_refires_periodically_while_stuck(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: a persistently stuck inbox must keep alerting, not fire once
+    and then go silent forever. The old `if n == threshold` check left a real
+    1095-consecutive-failure inbox unreported after the first toast.
+    """
+    from url2obsidian import inbox as inbox_mod
+
+    monkeypatch.setattr(inbox_mod, "_READ_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(inbox_mod, "_PERSISTENT_FAILURE_THRESHOLD", 3)
+    monkeypatch.setattr(
+        inbox_mod,
+        "_copy_via_cp",
+        lambda src, dst: (_ for _ in ()).throw(OSError(errno.EDEADLK, "locked")),
+    )
+    (tmp_path / "inbox.processing").write_text("https://example.com/a\n")
+
+    counts: list[int] = []
+    monkeypatch.setattr(
+        inbox_mod,
+        "_notify_persistent_failure",
+        lambda path, count: counts.append(count),
+    )
+
+    inbox = FileInbox(tmp_path)
+    for _ in range(6):
+        with pytest.raises(OSError):
+            inbox.list_pending()
+
+    # Fires at the threshold and again one threshold-window later.
+    assert counts == [3, 6]
 
 
 def test_enqueue_appends_to_inbox(tmp_path: Path):
